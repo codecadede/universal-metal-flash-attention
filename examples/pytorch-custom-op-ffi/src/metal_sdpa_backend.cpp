@@ -287,6 +287,8 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention(
     bool is_causal,
     std::optional<double> scale
 ) {
+    printf("🚨 ENTERING C++ quantized_scaled_dot_product_attention function!\n");
+    fflush(stdout);
     ensure_initialized();
 
     // Convert all tensors to CPU and contiguous
@@ -308,8 +310,8 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention(
         throw std::runtime_error("Quantized attention currently only supports 4D tensors [batch, seq_len, num_heads, head_dim]");
     }
 
-    // Create output tensor with FP32 precision by default (fixing Float16/Float32 mismatch)
-    auto output = torch::empty_like(q_cpu, torch::kFloat32);  // 🚨 FIXED: Force FP32 output
+    // Create output tensor with FP16 precision to match Metal kernel output
+    auto output = torch::empty_like(q_cpu, torch::kFloat16);  // 🚨 FIXED: Match Metal kernel FP16 output
 
     // Convert precision string to enum
     mfa_precision_t k_precision, v_precision;
@@ -329,8 +331,12 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention(
     // Calculate softmax scale
     float softmax_scale = scale ? static_cast<float>(*scale) : (1.0f / std::sqrt(static_cast<float>(head_dim)));
 
-    // Calculate quantization scales for K and V tensors
-    // Simple symmetric quantization: scale = max_abs_value / max_quantized_value
+    // PER-BLOCK QUANTIZATION: Calculate scales per block for better precision
+    // Following SageAttention approach with block sizes
+    int q_block_size = 128;  // BLKQ=128 for query
+    int kv_block_size = 64;  // BLKK=64 for key/value
+
+    // For now, use per-tensor as fallback (per-block implementation next)
     float k_scale, v_scale;
     int32_t k_zero_point = 0, v_zero_point = 0;  // Symmetric quantization
 
@@ -342,28 +348,30 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention(
         v_scale = v_cpu.abs().max().item<float>() / 7.0f;
     }
 
+    // TODO: Implement per-block scales
+    // std::vector<float> k_scales_per_block = calculate_per_block_scales(k_cpu, kv_block_size, precision);
+    // std::vector<float> v_scales_per_block = calculate_per_block_scales(v_cpu, kv_block_size, precision);
+
     // 🔧 FIX: Actually quantize Q, K and V tensors to INT8
     // Swift expects quantized data, not FP32 data + scales
 
-    // Calculate Q scale too
-    float q_scale;
-    if (precision == "int8") {
-        q_scale = q_cpu.abs().max().item<float>() / 127.0f;
-    } else { // int4
-        q_scale = q_cpu.abs().max().item<float>() / 7.0f;
-    }
+    // 🔧 FIX: Only quantize K and V, keep Q in original precision
+    // This is the standard approach for quantized attention to maintain accuracy
+    torch::Tensor q_original, k_quantized, v_quantized;
 
-    torch::Tensor q_quantized, k_quantized, v_quantized;
+    // Q stays in original precision (no quantization)
+    q_original = q_cpu; // Keep Q in FP32/BF16
+    float q_scale = 1.0f; // No scaling needed for Q
+
+    printf("🔧 DEBUG: Set q_scale = %f (should be 1.0)\n", q_scale);
+    fflush(stdout);
 
     if (precision == "int8") {
-        // Quantize Q: FP32 -> INT8
-        q_quantized = torch::round(q_cpu / q_scale).clamp(-127, 127).to(torch::kInt8);
         // Quantize K: FP32 -> INT8
         k_quantized = torch::round(k_cpu / k_scale).clamp(-127, 127).to(torch::kInt8);
         // Quantize V: FP32 -> INT8
         v_quantized = torch::round(v_cpu / v_scale).clamp(-127, 127).to(torch::kInt8);
     } else { // int4 - clamp to 4-bit range
-        q_quantized = torch::round(q_cpu / q_scale).clamp(-7, 7).to(torch::kInt8);
         k_quantized = torch::round(k_cpu / k_scale).clamp(-7, 7).to(torch::kInt8); // Store as INT8 but use 4-bit range
         v_quantized = torch::round(v_cpu / v_scale).clamp(-7, 7).to(torch::kInt8);
     }
@@ -375,9 +383,9 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention(
 
     mfa_error_t result;
 
-    // 🔧 FIX: Use quantized Q tensor data too
-    size_t q_quantized_bytes = q_quantized.numel() * q_quantized.element_size();
-    result = mfa_buffer_from_ptr(MetalSDPABackend::swift_context_, q_quantized.data_ptr(), q_quantized_bytes, &q_buffer);
+    // 🔧 FIX: Use original Q tensor (not quantized) - keep Q in original precision
+    size_t q_original_bytes = q_original.numel() * q_original.element_size();
+    result = mfa_buffer_from_ptr(MetalSDPABackend::swift_context_, q_original.data_ptr(), q_original_bytes, &q_buffer);
     if (result != MFA_SUCCESS) {
         throw std::runtime_error("Failed to create query buffer for quantized attention");
     }
@@ -412,18 +420,20 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention(
 
     try {
         // Call quantized attention function
+        printf("🚀 CALLING Swift with q_scale = %f (expect 1.0)\n", q_scale);
+        fflush(stdout);
         result = mfa_attention_forward_quantized(
             MetalSDPABackend::swift_context_,
             q_buffer, k_buffer, v_buffer, out_buffer,
             batch_size, seq_len_q, seq_len_kv, num_heads, head_dim,
             softmax_scale, is_causal,
-            q_scale, 0,  // 🔧 FIX: Use calculated Q scale, not 1.0
+            q_scale, 0,  // 🔧 FIX: Pass q_scale=1.0 since Q is not quantized
             k_scale, k_zero_point,
             v_scale, v_zero_point,
             q_precision,
             k_precision,
             v_precision,
-            MFA_PRECISION_FP32,  // 🚨 FIXED: Force FP32 output precision
+            MFA_PRECISION_FP16,  // 🚨 FIXED: Match FP16 output tensor precision
             false, false, false, false  // No transpose for standard layout
         );
 
@@ -441,6 +451,8 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention(
         // if (out_buffer) mfa_destroy_buffer(out_buffer);
 
         // Move output back to original device
+        printf("🎯 EXITING C++ function - returning tensor to device\n");
+        fflush(stdout);
         return output.to(query.device());
 
     } catch (...) {
@@ -546,25 +558,23 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention_with_conf
         v_scale = v_cpu.abs().max().item<float>() / 7.0f;
     }
 
-    // Calculate Q scale
-    float q_scale;
-    if (config.precision == "int8") {
-        q_scale = q_cpu.abs().max().item<float>() / 127.0f;
-    } else { // int4
-        q_scale = q_cpu.abs().max().item<float>() / 7.0f;
-    }
+    // 🔧 FIX: Only quantize K and V, keep Q in original precision
+    // This is the standard approach for quantized attention to maintain accuracy
+    torch::Tensor q_original, k_quantized, v_quantized;
 
-    torch::Tensor q_quantized, k_quantized, v_quantized;
+    // Q stays in original precision (no quantization)
+    q_original = q_cpu; // Keep Q in FP32/BF16
+    float q_scale = 1.0f; // No scaling needed for Q
+
+    printf("🔧 DEBUG: Set q_scale = %f (should be 1.0)\n", q_scale);
+    fflush(stdout);
 
     if (config.precision == "int8") {
-        // Quantize Q: FP32 -> INT8
-        q_quantized = torch::round(q_cpu / q_scale).clamp(-127, 127).to(torch::kInt8);
         // Quantize K: FP32 -> INT8
         k_quantized = torch::round(k_cpu / k_scale).clamp(-127, 127).to(torch::kInt8);
         // Quantize V: FP32 -> INT8
         v_quantized = torch::round(v_cpu / v_scale).clamp(-127, 127).to(torch::kInt8);
     } else { // int4 - clamp to 4-bit range
-        q_quantized = torch::round(q_cpu / q_scale).clamp(-7, 7).to(torch::kInt8);
         k_quantized = torch::round(k_cpu / k_scale).clamp(-7, 7).to(torch::kInt8);
         v_quantized = torch::round(v_cpu / v_scale).clamp(-7, 7).to(torch::kInt8);
     }
@@ -572,14 +582,14 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention_with_conf
     // Create MFA buffers
     mfa_buffer_t q_buffer, k_buffer, v_buffer, out_buffer;
 
-    size_t q_quantized_bytes = q_quantized.numel() * q_quantized.element_size();
+    size_t q_original_bytes = q_original.numel() * q_original.element_size();
     size_t k_quantized_bytes = k_quantized.numel() * k_quantized.element_size();
     size_t v_quantized_bytes = v_quantized.numel() * v_quantized.element_size();
     size_t out_bytes = output.numel() * output.element_size();
 
     mfa_error_t result;
 
-    result = mfa_buffer_from_ptr(MetalSDPABackend::swift_context_, q_quantized.data_ptr(), q_quantized_bytes, &q_buffer);
+    result = mfa_buffer_from_ptr(MetalSDPABackend::swift_context_, q_original.data_ptr(), q_original_bytes, &q_buffer);
     if (result != MFA_SUCCESS) {
         throw std::runtime_error("Failed to create query buffer for configurable quantized attention");
     }
@@ -606,7 +616,7 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention_with_conf
             q_buffer, k_buffer, v_buffer, out_buffer,
             batch_size, seq_len_q, seq_len_kv, num_heads, head_dim,
             softmax_scale, config.is_causal,
-            q_scale, 0,  // Q scale and zero point
+            q_scale, 0,  // 🔧 FIX: Pass q_scale=1.0 since Q is not quantized
             k_scale, k_zero_point,
             v_scale, v_zero_point,
             q_precision,
@@ -621,6 +631,8 @@ torch::Tensor MetalSDPABackend::quantized_scaled_dot_product_attention_with_conf
         }
 
         // Move output back to original device
+        printf("🎯 EXITING C++ function - returning tensor to device\n");
+        fflush(stdout);
         return output.to(query.device());
 
     } catch (...) {
